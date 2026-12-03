@@ -425,6 +425,35 @@ def translate_abs(builder: IRBuilder, expr: CallExpr, callee: RefExpr) -> Value 
     return None
 
 
+@specialize_function("builtins.round")
+def translate_round(builder: IRBuilder, expr: CallExpr, callee: RefExpr) -> Value | None:
+    if len(expr.args) == 1 and expr.arg_kinds == [ARG_POS]:
+        arg_type = builder.node_type(expr.args[0])
+        if is_int_rprimitive(arg_type):
+            arg = builder.accept(expr.args[0])
+            # A long int can be an instance of an int subclass that overrides __round__.
+            arg_class = builder.primitive_op(type_of_int_op, [arg], expr.line)
+            int_class = builder.load_builtin("builtins.int", expr.line)
+            assert int_class is not None
+            is_exact_int = builder.translate_is_op(arg_class, int_class, "is", expr.line)
+            exact_block, subclass_block, next_block = BasicBlock(), BasicBlock(), BasicBlock()
+            result = Register(int_rprimitive)
+            builder.add_bool_branch(is_exact_int, exact_block, subclass_block)
+
+            builder.activate_block(exact_block)
+            builder.assign(result, arg, expr.line)
+            builder.goto(next_block)
+
+            builder.activate_block(subclass_block)
+            rounded = builder.call_refexpr_with_args(expr, callee, [arg])
+            builder.assign(result, builder.coerce(rounded, int_rprimitive, expr.line), expr.line)
+            builder.goto(next_block)
+
+            builder.activate_block(next_block)
+            return result
+    return None
+
+
 @specialize_function("builtins.len")
 def translate_len(builder: IRBuilder, expr: CallExpr, callee: RefExpr) -> Value | None:
     if len(expr.args) == 1 and expr.arg_kinds == [ARG_POS]:
@@ -1871,11 +1900,15 @@ def translate_bytes_writer_set_item(
     # Get the BytesWriter object
     obj = builder.accept(base_expr)
 
-    # Get the index and value arguments
+    # Get the index and value arguments. Convert them before checking the index,
+    # since the conversions can call __index__, which can change the length or the
+    # buffer of the writer.
     index = builder.accept(args[0])
-    value = builder.accept(args[1])
     if is_int_rprimitive(index.type):
         index = coerce_int_index_to_int64(builder, index, ctx_expr.line)
+    else:
+        index = builder.coerce(index, int64_rprimitive, ctx_expr.line)
+    value = builder.coerce(builder.accept(args[1]), uint8_rprimitive, ctx_expr.line)
 
     # Adjust the index (handle negative indices)
     adjusted_index = builder.primitive_op(
